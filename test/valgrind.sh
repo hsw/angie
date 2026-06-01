@@ -58,13 +58,13 @@ cleanup() {
 trap cleanup EXIT
 
 # --- build ----------------------------------------------------------------
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    log "building ${IMAGE} from test/docker/Dockerfile.valgrind"
-    docker build -t "$IMAGE" -f test/docker/Dockerfile.valgrind . || {
-        echo "valgrind.sh: docker build failed" >&2; exit 1; }
-else
-    log "reusing existing image ${IMAGE} (docker rmi ${IMAGE} to force rebuild)"
-fi
+# ALWAYS rebuild: the source under test changes between runs, so reusing an
+# existing :latest would validate a STALE binary and report a false green. The
+# docker layer cache makes this near-instant when nothing changed, and correctly
+# picks up source/config edits when something did.
+log "building ${IMAGE} from test/docker/Dockerfile.valgrind"
+docker build -t "$IMAGE" -f test/docker/Dockerfile.valgrind . || {
+    echo "valgrind.sh: docker build failed" >&2; exit 1; }
 
 # --- boot (sleep entrypoint so we orchestrate via docker exec) ------------
 cleanup

@@ -4903,7 +4903,9 @@ ngx_http_get_stats_zone(ngx_http_request_t *r,
     }
 
     /* genuinely new host (rare): exclusive lock with a re-check to close the
-     * race of two workers inserting the same key concurrently
+     * race of two workers inserting the same key concurrently.  This writer
+     * waits behind any active fast-path readers (rwlock is not writer-priority),
+     * which is acceptable here: the rlock hold is tiny and new hosts are rare.
      */
 
     ngx_rwlock_wlock(&zone->sh->lock);
