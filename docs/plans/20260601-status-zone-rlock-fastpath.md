@@ -207,14 +207,14 @@ Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→retur
 ### Task 7: Подготовить upstream MR
 
 **Files:**
-- Create: `docs/plans/status-zone-rlock-commit-message.md` (временный, для черновика)
+- Create: `tmp/status-zone-rlock-mr-draft.md` (временный черновик в gitignored `tmp/`; commit-message + MR-описание для review, без push/remote MR)
 
-- [ ] Написать commit message: краткое описание проблемы, решения, correctness argument
-- [ ] `git diff` — проверить что патч минимален (только `ngx_http_request.c`)
-- [ ] Создать ветку: `git checkout -b fix/status-zone-rlock-fastpath`
-- [ ] Commit: `git commit -m "http: use rlock fast-path in ngx_http_get_stats_zone"`
-- [ ] Подготовить описание MR: воспроизведение проблемы (perf числа), решение, инварианты корректности, bench results
-- [ ] В MR явно указать: патч tied to no-eviction invariant. Если maintainers захотят LRU — fast-path нужно убрать или перейти на refcount/RCU. Предложить: при добавлении LRU использовать atomic refcount на узле (evictor ждёт refcount==0)
+- [x] Написать commit message: краткое описание проблемы, решения, correctness argument — готов в `tmp/status-zone-rlock-mr-draft.md` (subject `http: use rlock fast-path in ngx_http_get_stats_zone` + body: проблема/решение/3 ветки/correctness)
+- [x] `git diff` — проверить что патч минимален (только `ngx_http_request.c`) — подтверждено: единственное core-изменение для upstream MR в `src/http/ngx_http_request.c` (функция `ngx_http_get_stats_zone`). `git diff --stat master -- src/http/ngx_http_request.c` → `1 file changed, 36 insertions(+)`. Остальные файлы ветки (`test/`, `tests/status_zone_rlock.t`, `misc/bench-*.sh`, план, `.dockerignore`) — локальный tooling/тесты, отдельно от минимального upstream-патча (отмечено в draft)
+- [x] ~~Создать ветку: `git checkout -b fix/status-zone-rlock-fastpath`~~ — superseded: работа уже закоммичена локально на ветке `status-zone-rlock-fastpath`; отдельная ветка/push не создаётся по инструкции пользователя
+- [x] ~~Commit: `git commit -m "http: use rlock fast-path in ngx_http_get_stats_zone"`~~ — superseded: работа уже закоммичена локально на ветке `status-zone-rlock-fastpath` (commits `f319cac..2a61dd8`); отдельный commit/push не делается по инструкции пользователя
+- [x] Подготовить описание MR: воспроизведение проблемы (perf числа), решение, инварианты корректности, validation — готово в `tmp/status-zone-rlock-mr-draft.md` (reproduction: ~4.55% cycles / uprobe ngx_rwlock_wlock; решение 3 ветки; инварианты; validation: nginx-c-audit 0 High/Medium + 1 Low fixed, SAST 5 tools, ASAN/UBSan, valgrind, perl test, docker ubuntu-24.04). REVIEW ONLY — без push/remote MR
+- [x] В MR явно указать: патч tied to no-eviction invariant. Если maintainers захотят LRU — fast-path нужно убрать или перейти на refcount/RCU (evictor ждёт refcount==0) — включено отдельным prominent-разделом «IMPORTANT CAVEAT» в `tmp/status-zone-rlock-mr-draft.md`
 
 ### Task 8: Verify acceptance criteria
 
