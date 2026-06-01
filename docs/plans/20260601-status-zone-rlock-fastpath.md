@@ -152,12 +152,12 @@ Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→retur
 **Files:**
 - Modify: `src/http/ngx_http_request.c`
 
-- [ ] Заменить тело функции после `hash = ngx_crc32_short(...)` согласно Solution Overview
-- [ ] Ветка ①: `ngx_rwlock_rlock` → lookup → `ngx_rwlock_unlock` → early return если found
-- [ ] Ветка ②: проверить `zone->sh->stats_count >= zone->count` без lock → `return zone->sh->first_node`
-- [ ] Ветка ③: `ngx_rwlock_wlock` → re-lookup (double-check) → insert если NULL → `ngx_rwlock_unlock`
-- [ ] Убедиться что все exit path'ы вызывают unlock (нет leak'ов lock'а)
-- [ ] Проверить `NGX_HTTP_SSL` conditional внутри insert — сохранить без изменений
+- [x] Заменить тело функции после `hash = ngx_crc32_short(...)` согласно Solution Overview
+- [x] Ветка ①: `ngx_rwlock_rlock` → lookup → `ngx_rwlock_unlock` → early return если found
+- [x] Ветка ②: проверить `zone->sh->stats_count >= zone->count` без lock → `return zone->sh->first_node`
+- [x] Ветка ③: `ngx_rwlock_wlock` → re-lookup (double-check) → insert если NULL → `ngx_rwlock_unlock`
+- [x] Убедиться что все exit path'ы вызывают unlock (нет leak'ов lock'а) — трассировка: rlock@4881 unlock@4887 всегда; wlock@4905 unlock@4911 (cap re-check) или @4940 (fall-through); нет return под lock
+- [x] Проверить `NGX_HTTP_SSL` conditional внутри insert — сохранить без изменений — сохранён идентично (строки 4925-4927)
 
 ### Task 3: Собрать локально
 

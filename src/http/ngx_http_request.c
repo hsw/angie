@@ -4870,6 +4870,38 @@ ngx_http_get_stats_zone(ngx_http_request_t *r,
 
     hash = ngx_crc32_short(key.data, key.len);
 
+    /* fast path: shared read-lock, almost always the host already exists.
+     *
+     * rlock is safe here only because stats nodes are never freed (arena
+     * bump-allocator, no ngx_rbtree_delete): a pointer found under rlock
+     * stays valid forever.  If LRU eviction is ever added, this fast path
+     * must revert to wlock or adopt RCU/hazard pointers.
+     */
+
+    ngx_rwlock_rlock(&zone->sh->lock);
+
+    node = ngx_http_stats_zone_lookup(&zone->sh->rbtree, &key, hash);
+
+    stats_zone = node ? (ngx_http_stats_zone_node_t *) &node->color : NULL;
+
+    ngx_rwlock_unlock(&zone->sh->lock);
+
+    if (stats_zone != NULL) {
+        return stats_zone;
+    }
+
+    /* zone at cap: no lock needed, stats_count grows monotonically; a stale
+     * read can only send us into the exclusive branch below, which re-checks
+     */
+
+    if (zone->sh->stats_count >= zone->count) {
+        return zone->sh->first_node;
+    }
+
+    /* genuinely new host (rare): exclusive lock with a re-check to close the
+     * race of two workers inserting the same key concurrently
+     */
+
     ngx_rwlock_wlock(&zone->sh->lock);
 
     node = ngx_http_stats_zone_lookup(&zone->sh->rbtree, &key, hash);
