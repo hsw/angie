@@ -96,20 +96,23 @@ in_scope() {
     ' "$logf"
 }
 
-# require_nonempty_log <tool> <logpath> : guard against a vacuous green when the
-# `tee` leg of an analyzer pipeline fails (e.g. $RESULTS unwritable or full). A
-# genuine run — even a clean one — always emits non-empty log output (headers,
-# progress, "no findings" lines), so a missing or zero-byte log reliably means
-# the analyzer/tee never produced output. Fail CLOSED: set overall_rc=1 and
-# return non-zero so the caller can skip the (meaningless) scoped gate.
-require_nonempty_log() {
-    local tool="$1" logf="$2"
-    if [ ! -s "$logf" ]; then
-        echo "BLOCKING: analyzer ${tool} produced no log output — tee failed or analyzer never ran; failing closed (expected ${logf})" >&2
+# tee_failed <tool> <tee_rc> : the analyzer pipeline is `tool ... | tee <log>`.
+# Each analyzer log is truncated immediately BEFORE its pipeline (`: > <log>`),
+# so the log only ever holds THIS run's output — staleness can never produce a
+# false green. The "did the log get written" signal is `tee`'s exit status
+# (PIPESTATUS[1]), NOT log emptiness: a clean silent run (e.g. clang-tidy with no
+# diagnostics) legitimately writes a zero-byte log, so emptiness is not failure.
+# A non-zero tee_rc means the log could not be written (e.g. $RESULTS unwritable
+# or full) → the gate cannot trust its analysis. Fail CLOSED: set overall_rc=1
+# and return non-zero so the caller skips the (untrustworthy) scoped gate.
+tee_failed() {
+    local tool="$1" tee_rc="$2"
+    if [ "$tee_rc" -ne 0 ]; then
+        echo "BLOCKING: could not write ${tool} log — tee failed (rc=${tee_rc}); failing closed" >&2
         overall_rc=1
-        return 1
+        return 0
     fi
-    return 0
+    return 1
 }
 
 configure_nginx() {
@@ -143,7 +146,12 @@ run_scan_build() {
     # ADVISORY: --status-bugs makes scan-build exit non-zero on any finding. We
     # log the rc but never OR it into overall_rc (and scan-build findings span
     # the whole core tree, far outside our function).
-    local rc
+    # NOTE: declare locals BEFORE the pipeline; snapshot the WHOLE PIPESTATUS in
+    # ONE statement before indexing. A scalar `rc=${PIPESTATUS[0]}` resets
+    # PIPESTATUS, so reading [1] afterwards would lose tee's real status. See the
+    # run_clang_tidy comment for the full rationale.
+    local rc tee_rc ps
+    : > "$RESULTS/scan-build.log"
     CCC_CC=clang CCC_CXX=clang++ \
     scan-build \
       -o "$RESULTS/scan-build" \
@@ -153,8 +161,8 @@ run_scan_build() {
       -enable-checker alpha.core.SizeofPtr \
       make -j"$(nproc)" \
       2>&1 | tee "$RESULTS/scan-build.log"
-    rc=${PIPESTATUS[0]}
-    if ! require_nonempty_log scan-build "$RESULTS/scan-build.log"; then
+    ps=("${PIPESTATUS[@]}"); rc=${ps[0]}; tee_rc=${ps[1]}
+    if tee_failed scan-build "$tee_rc"; then
         return
     fi
     if [ "$rc" -ne 0 ]; then
@@ -182,18 +190,27 @@ run_clang_tidy() {
     # distinct from "ran and emitted diagnostics". clang-tidy returns non-zero
     # when it prints diagnostics OR when it genuinely fails; only the latter
     # (non-zero with NO diagnostic line at all) means the analysis did not run.
-    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
-    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
-    local rc
+    # NOTE: declare locals BEFORE the pipeline — a `local` between the pipeline
+    # and the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
+    # CRITICAL: snapshot the WHOLE PIPESTATUS array in ONE statement (`ps=(...)`)
+    # before reading any element. A scalar `rc=${PIPESTATUS[0]}` is itself a
+    # command that RESETS PIPESTATUS to a 1-element array, so a subsequent
+    # `tee_rc=${PIPESTATUS[1]}` would read an UNSET index (always 0 under :-,
+    # silently masking a real tee failure). Index the snapshot instead.
+    local rc tee_rc ps
+    : > "$RESULTS/clang-tidy.log"
     clang-tidy \
       --checks='-*,clang-analyzer-*,cert-*,bugprone-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling' \
       -p "${NGINX_SRC}/compile_commands.json" \
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/clang-tidy.log"
-    rc=${PIPESTATUS[0]}
-    if ! require_nonempty_log clang-tidy "$RESULTS/clang-tidy.log"; then
+    ps=("${PIPESTATUS[@]}"); rc=${ps[0]}; tee_rc=${ps[1]}
+    if tee_failed clang-tidy "$tee_rc"; then
         return
     fi
+    # A clean SILENT clang-tidy run (rc 0, empty log) is legitimate — no false
+    # positive on emptiness. Only a hard CRASH (rc!=0 AND no diagnostic line at
+    # all) means the analysis did not run → fail closed.
     if [ "$rc" -ne 0 ] && ! grep -qE 'warning:|error:|note:' "$RESULTS/clang-tidy.log"; then
         echo "BLOCKING: clang-tidy exited $rc with NO diagnostics — analyzer crashed or failed to load the translation unit (check $RESULTS/clang-tidy.log)" >&2
         overall_rc=1
@@ -231,9 +248,12 @@ run_cppcheck() {
     # FAIL CLOSED on a tool-EXECUTION failure. cppcheck exits 0 even when it
     # reports findings (we do NOT pass --error-exitcode), so any non-zero rc here
     # means cppcheck itself failed to run — the analysis is invalid, fail closed.
-    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
-    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
-    local rc
+    # NOTE: declare locals BEFORE the pipeline; snapshot the WHOLE PIPESTATUS in
+    # ONE statement before indexing. A scalar `rc=${PIPESTATUS[0]}` resets
+    # PIPESTATUS, so reading [1] afterwards would lose tee's real status. See the
+    # run_clang_tidy comment for the full rationale.
+    local rc tee_rc ps
+    : > "$RESULTS/cppcheck.log"
     cppcheck \
       -j "$(nproc)" \
       --enable=warning,performance,portability,style \
@@ -246,8 +266,8 @@ run_cppcheck() {
       --template='{file}:{line}: [{severity}] {id}: {message}' \
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/cppcheck.log"
-    rc=${PIPESTATUS[0]}
-    if ! require_nonempty_log cppcheck "$RESULTS/cppcheck.log"; then
+    ps=("${PIPESTATUS[@]}"); rc=${ps[0]}; tee_rc=${ps[1]}
+    if tee_failed cppcheck "$tee_rc"; then
         return
     fi
     if [ "$rc" -ne 0 ]; then
@@ -281,12 +301,15 @@ run_gcc_fanalyzer() {
     # of the compile; the build is configured -Wno-error, so a non-zero make rc
     # means a hard compile/make failure, not a warning. If the build didn't
     # complete, the analysis is incomplete — a green gate would be false.
-    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
-    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
-    local rc
+    # NOTE: declare locals BEFORE the pipeline; snapshot the WHOLE PIPESTATUS in
+    # ONE statement before indexing. A scalar `rc=${PIPESTATUS[0]}` resets
+    # PIPESTATUS, so reading [1] afterwards would lose tee's real status. See the
+    # run_clang_tidy comment for the full rationale.
+    local rc tee_rc ps
+    : > "$RESULTS/gcc-fanalyzer.log"
     make -j"$(nproc)" 2>&1 | tee "$RESULTS/gcc-fanalyzer.log"
-    rc=${PIPESTATUS[0]}
-    if ! require_nonempty_log gcc-fanalyzer "$RESULTS/gcc-fanalyzer.log"; then
+    ps=("${PIPESTATUS[@]}"); rc=${ps[0]}; tee_rc=${ps[1]}
+    if tee_failed gcc-fanalyzer "$tee_rc"; then
         return
     fi
     if [ "$rc" -ne 0 ]; then
@@ -318,14 +341,17 @@ run_flawfinder() {
     # FAIL CLOSED on a tool-EXECUTION failure. --error-level is intentionally NOT
     # passed (it would gate file-wide), so flawfinder exits 0 even when it lists
     # hits; any non-zero rc here means flawfinder itself crashed — fail closed.
-    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
-    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
-    local rc
+    # NOTE: declare locals BEFORE the pipeline; snapshot the WHOLE PIPESTATUS in
+    # ONE statement before indexing. A scalar `rc=${PIPESTATUS[0]}` resets
+    # PIPESTATUS, so reading [1] afterwards would lose tee's real status. See the
+    # run_clang_tidy comment for the full rationale.
+    local rc tee_rc ps
+    : > "$RESULTS/flawfinder.log"
     flawfinder --columns --context --minlevel=1 \
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/flawfinder.log"
-    rc=${PIPESTATUS[0]}
-    if ! require_nonempty_log flawfinder "$RESULTS/flawfinder.log"; then
+    ps=("${PIPESTATUS[@]}"); rc=${ps[0]}; tee_rc=${ps[1]}
+    if tee_failed flawfinder "$tee_rc"; then
         return
     fi
     if [ "$rc" -ne 0 ]; then
