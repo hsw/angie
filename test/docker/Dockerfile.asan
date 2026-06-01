@@ -54,11 +54,18 @@ COPY configure ./configure
 #   -fno-omit-frame-pointer -g : usable stack traces.
 #   -Wno-error : clang warnings must not abort the build (the tree is -Werror).
 #
-# ASAN_OPTIONS=detect_leaks=0 is prefixed for configure: Angie's auto/ feature
-# probes compile and RUN tiny binaries; a probe "leak" under LSan would make it
-# exit nonzero and mislead configure. Same prefix/module flags as test/Dockerfile.
+# ASAN_OPTIONS=detect_leaks=0 is EXPORTED for the whole RUN (not just prefixed on
+# ./configure): two build-time steps execute the instrumented binary and would
+# otherwise trip LeakSanitizer ->
+#   1. Angie's auto/ feature probes compile and RUN tiny binaries; a probe "leak"
+#      under LSan would make the probe exit nonzero and mislead configure.
+#   2. the `angie -V` smoke test below runs the instrumented binary; on Linux LSan
+#      needs ptrace, which the Docker BUILD sandbox (buildkit seccomp) blocks, so
+#      LSan aborts with "LeakSanitizer has encountered a fatal error" and the
+#      build RUN fails. (macOS has no LSan, so this only manifests on Linux.)
+# detect_leaks=0 disables LSan for both. Same module/flags as test/Dockerfile.
 RUN set -eux; \
-    ASAN_OPTIONS=detect_leaks=0 \
+    export ASAN_OPTIONS=detect_leaks=0; \
     ./configure \
         --prefix=/etc/angie \
         --sbin-path=/usr/sbin/angie \
