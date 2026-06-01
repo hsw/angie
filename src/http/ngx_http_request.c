@@ -4891,10 +4891,14 @@ ngx_http_get_stats_zone(ngx_http_request_t *r,
     }
 
     /* zone at cap: no lock needed, stats_count grows monotonically; a stale
-     * read can only send us into the exclusive branch below, which re-checks
+     * read can only send us into the exclusive branch below, which re-checks.
+     * The read is intentionally racy with the wlock-guarded stats_count++;
+     * volatile makes that explicit and stops the compiler from duplicating or
+     * hoisting the load.  An aligned word load is tear-free on all targets, so
+     * no barrier is needed for correctness.
      */
 
-    if (zone->sh->stats_count >= zone->count) {
+    if (*(volatile ngx_uint_t *) &zone->sh->stats_count >= zone->count) {
         return zone->sh->first_node;
     }
 

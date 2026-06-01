@@ -174,11 +174,11 @@ Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→retur
 **Files:**
 - Read: изменённый `src/http/ngx_http_request.c`
 
-- [ ] Запустить `/nginx-c-audit` на патч с фокусом на: lock leaks, memory ordering, rbtree traversal safety under rlock
-- [ ] Проверить: корректна ли ветка ② без memory barrier (x86 TSO model vs ARM/POWER)
-- [ ] Проверить: нет ли ABA-проблемы при lookup под rlock → wlock upgrade
-- [ ] Исправить все findings High/Medium severity из аудита
-- [ ] Задокументировать accepted Low severity findings с обоснованием
+- [x] Запустить `/nginx-c-audit` на патч с фокусом на: lock leaks, memory ordering, rbtree traversal safety under rlock — аудит выполнен (single-pass по 4 спискам skill'а). Lock leaks: НЕТ (rlock@4881→unlock@4887 безусловно; wlock@4905→unlock@4911|@4940 на всех путях; нет double-unlock, нет return под lock). rbtree traversal: безопасно — `ngx_http_stats_zone_lookup` read-only, все мутации только под wlock, rlock⊥wlock взаимоисключны в `ngx_rwlock.c`. Findings: 0 Critical, 0 High, 0 Medium, 1 Low
+- [x] Проверить: корректна ли ветка ② без memory barrier (x86 TSO model vs ARM/POWER) — ДА, barrier не нужен для корректности ни на TSO, ни на ARM/POWER. Логика самокорректирующаяся: stale-low → ветка ③ → wlock → re-check stats_count@4910 под lock'ом; stale-high → return first_node (документированное overflow-поведение, безвредно). Stale-значение нигде не используется для индексации памяти/размера аллокации, поэтому ordering относительно других shared-записей нерелевантен. Инвариант 4 подтверждён. Word-tearing: aligned word-load атомарен относительно разрыва на всех целевых арх → torn read невозможен. Формально это data race (UB по стандарту) → исправлено volatile-read'ом (Low finding ниже)
+- [x] Проверить: нет ли ABA-проблемы при lookup под rlock → wlock upgrade — ABA НЕТ. Ветка ① возвращает указатель на узел (не CAS-сравниваемое значение); узлы никогда не освобождаются/не переиспользуются (arena bump, нет `ngx_rbtree_delete`) — нет «B», которое вернулось бы как «A». В окне unlock→wlock для miss единственный возможный переход absent→present (другой worker вставил тот же ключ), что ловит double-check re-lookup@4907 и переиспользует узел (`else`@4936). present→absent невозможен. Классический optimistic double-checked-lock, корректен именно благодаря no-eviction инварианту
+- [x] Исправить все findings High/Medium severity из аудита — High/Medium findings отсутствуют (0/0), исправлять нечего
+- [x] Задокументировать accepted Low severity findings с обоснованием — Low #1: lockless read `stats_count`@4897 — формальный data race / не явно tear-safe. Real-world-безопасен на всех арх (aligned word-load), самокорректируется через re-check ветки ③, barrier не нужен. ИСПРАВЛЕНО минимально: read через `*(volatile ngx_uint_t *)&...` — делает намеренный race явным и запрещает компилятору дублировать/hoist'ить load. Сборка `make -f objs/Makefile objs/src/http/ngx_http_request.o` чистая под `-Werror`, без warnings
 
 ### Task 5: Написать нагрузочный тест
 
