@@ -104,7 +104,9 @@ in_scope() {
 # diagnostics) legitimately writes a zero-byte log, so emptiness is not failure.
 # A non-zero tee_rc means the log could not be written (e.g. $RESULTS unwritable
 # or full) → the gate cannot trust its analysis. Fail CLOSED: set overall_rc=1
-# and return non-zero so the caller skips the (untrustworthy) scoped gate.
+# and return 0 (success) == "yes, tee failed, caller should bail" so that
+# `if tee_failed <tool> <rc>; then return; fi` skips the (untrustworthy) scoped
+# gate. When tee_rc is 0 (log written), return non-zero == "tee ok, carry on".
 tee_failed() {
     local tool="$1" tee_rc="$2"
     if [ "$tee_rc" -ne 0 ]; then
