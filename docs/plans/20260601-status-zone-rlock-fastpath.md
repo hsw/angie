@@ -1,0 +1,253 @@
+# status_zone rlock fast-path: ngx_http_get_stats_zone
+
+## Overview
+
+Заменить `ngx_rwlock_wlock` на `ngx_rwlock_rlock` в fast-path функции
+`ngx_http_get_stats_zone` (`src/http/ngx_http_request.c`).
+
+**Проблема:** функция берёт write-lock на каждый запрос — даже когда хост уже существует
+в rbtree (99.99% случаев при 18K+ хостов). Write-lock исключает всех остальных readers
+и writers, включая Prometheus scrape.
+
+**Решение — три ветки:**
+
+1. **Fast path** (хост существует): `rlock → lookup → unlock → return`  
+   Concurrent readers, нет contention между workers.
+
+2. **Zone at cap**: `check stats_count без lock → return first_node`  
+   Нулевой overhead при DDoS с рандомными Host-заголовками.
+
+3. **Genuinely new host** (редко): `wlock → re-check → insert → unlock`  
+   Обычный exclusive insert с double-check против race.
+
+**Эффект:**
+- Scrape (rlock) и per-request трафик (rlock) перестают исключать друг друга
+- DDoS flood на один хост: нулевой lock contention (40 workers читают параллельно)
+- DDoS с рандомными хостами: return first_node без lock'а вообще
+- 4.55% angie cycles на rwlock_wlock → приближается к нулю для steady-state трафика
+
+## Context
+
+**Репозиторий:** `/Users/hsw/Library/CloudStorage/Dropbox/Repos/angie` (Angie 1.12.0, main)
+
+**Ключевые файлы:**
+- `src/http/ngx_http_request.c:4839` — `ngx_http_get_stats_zone()`, здесь патч
+- `src/http/ngx_http_core_module.h:189` — `ngx_http_stats_zone_node_t`, `ngx_http_stats_zone_shctx_t`
+- `src/core/ngx_rwlock.c` — spin 2048 + sched_yield реализация
+- `src/core/ngx_rwlock.h` — `ngx_rwlock_rlock`, `ngx_rwlock_wlock`, `ngx_rwlock_unlock`
+- `tests/` — существующие тесты (perl-based, nginx test framework)
+
+**Черновик патча:** `ddos2/docs/review-performance-l1-angie.md`, Appendix A  
+**Анализ производительности:** тот же файл
+
+**Ключевые инварианты корректности:**
+1. Узлы rbtree НИКОГДА не удаляются / не перемещаются (arena bump-allocator, нет `rbtree_delete`). Указатель, найденный под rlock, валиден навсегда.
+2. rbtree консистентен под rlock: вставки (единственные изменения) только под wlock — взаимоисключение.
+3. Double-check под wlock закрывает race двух одновременных inserter'ов.
+4. `stats_count` монотонно растёт — stale read в ветке ② безопасен: worst case — лишний wlock-attempt, re-check в ③ исправит с актуальным значением. Memory barrier не нужен (stale read → ветка ③, не UB).
+5. Атомарные счётчики после unlock не требуют lock'а.
+6. Scrape (`ngx_http_request.c:4638`) ходит по `next`-linked-list под rlock; вставка мутирует `last_node->next` только под wlock — взаимоисключение сохраняется. Патч не меняет эту границу.
+7. `current_node` (`ngx_http_core_module.h:230`) — поле scrape-итерации, записывается под rlock в scrape-контексте, не трогается патчем.
+8. **Reload-совместимость:** во время graceful reload старые workers (wlock-only) и новые workers (rlock fast-path) coexist на одном shm. Безопасно — оба используют тот же `zone->sh->lock` с совместимым encoding: wlock (UINT64_MAX) блокирует rlock, rlock (N) блокирует wlock. Если размер зоны изменился — новый shm fresh, старый shm изолирован у старых workers до дренажа. Никакой дополнительной координации не требуется.
+
+## Development Approach
+
+- **Testing approach:** Regular (code → audit → bench → tests)
+- Один логический шаг за раз; каждый шаг завершать полностью перед следующим
+- C-код: проверять компиляцию после каждого изменения (`make -j4`)
+- Перед финализацией — аудит через `/nginx-c-audit`
+- Тест производительности: wrk benchmark до/после
+
+## Testing Strategy
+
+**Корректность:**
+- Существующие perl-тесты из `tests/` — запустить `prove` после изменения
+- Модель для нового теста: `tests/api_http_status_zone.t` (не `status_zone*.t` — такого нет)
+- Добавить test case: keyed `status_zone $host`, N последовательных запросов, проверить счётчики корректны
+- Добавить test case: zone at cap → overflow запросы маппятся на first_node, нет crash'а
+- Race condition через perl-framework НЕ тестируется (Test::Nginx — single-client). Race-closure доказывается кодом + аудитом.
+
+**Производительность:**
+- Инструмент: `wrk` — установить если нет (`brew install wrk` macOS / `apt install wrk` Linux)
+- Benchmark выполнять на Linux (macOS build использует Darwin `ngx_atomic.h` — не репрезентативен для prod)
+- wrk: 40 threads × 1000 connections, 3 сценария: known hosts / zone fill / scrape+traffic
+- **Acceptance gate:** uprobe `ngx_rwlock_wlock` count → ~0 для steady-state (known hosts), wlock только при новых хостах после restart. Это прямой сигнал, точнее чем throughput %.
+- Throughput: no regression (не деградирует), абсолютный % gain — вторичная метрика
+
+**Нагрузочный тест на production (read-only):**
+- uprobe на `ngx_rwlock_wlock` в angie: `sudo perf stat -e probe_angie:ngx_rwlock_wlock -a -- sleep 10`
+- Сервер 83.147.209.3 (только профилирование, не деплой)
+
+## Solution Overview
+
+```c
+// БЫЛО: write-lock на каждый запрос
+ngx_rwlock_wlock(&zone->sh->lock);
+node = ngx_http_stats_zone_lookup(...);
+if (node == NULL) { /* insert */ } else { stats_zone = &node->color; }
+ngx_rwlock_unlock(&zone->sh->lock);
+
+// СТАЛО:
+// ① Fast path — shared read-lock (почти всегда)
+ngx_rwlock_rlock(&zone->sh->lock);
+node = ngx_http_stats_zone_lookup(...);
+stats_zone = node ? (ngx_http_stats_zone_node_t *) &node->color : NULL;
+ngx_rwlock_unlock(&zone->sh->lock);
+if (stats_zone != NULL) { return stats_zone; }
+
+// ② Zone at cap — без lock'а
+if (zone->sh->stats_count >= zone->count) { return zone->sh->first_node; }
+
+// ③ New host — exclusive lock с re-check
+ngx_rwlock_wlock(&zone->sh->lock);
+node = ngx_http_stats_zone_lookup(...);  // re-check!
+if (node == NULL) { /* insert */ } else { stats_zone = &node->color; }
+ngx_rwlock_unlock(&zone->sh->lock);
+return stats_zone;
+```
+
+## Technical Details
+
+**rwlock encoding** (`src/core/ngx_rwlock.c`):
+- `lock == 0` → free
+- `lock == UINT64_MAX` → writer holds (exclusive)
+- `lock == N` (1..UINT64_MAX-1) → N concurrent readers
+
+**Arena layout** (`ngx_http_stats_zone_shctx_t`):
+```
+[first_node][node1][node2]...[last_node] → [next slot]
+```
+`last_node + sizeof(ngx_http_stats_zone_node_t)` = следующий слот.
+Нет malloc/free — только bump. Узлы неподвижны навсегда.
+
+**Race scenario, который закрывает double-check:**
+```
+Worker A: rlock→miss→unlock → wlock→miss→insert→unlock
+Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→return
+```
+Без re-check: B вставил бы дубликат с тем же ключом.
+
+**stats_count stale read (ветка ②):**
+- Читаем без lock, может вернуть устаревшее значение
+- Если устарело → идём в ветку ③ → wlock → re-check с актуальным stats_count
+- Никакого UB: stats_count только инкрементируется
+
+## Implementation Steps
+
+### Task 1: Прочитать и зафиксировать текущий код
+
+**Files:**
+- Read: `src/http/ngx_http_request.c` (функция `ngx_http_get_stats_zone`, строки ~4839–4920)
+- Read: `src/http/ngx_http_core_module.h` (структуры ~187–230)
+- Read: `src/core/ngx_rwlock.c`, `src/core/ngx_rwlock.h`
+
+- [x] Прочитать `ngx_http_get_stats_zone` в 1.12.0, убедиться что совпадает с черновиком из Appendix A — Appendix A (`ddos2/docs/review-performance-l1-angie.md`) отсутствует; проверено по реальному исходнику `src/http/ngx_http_request.c:4839-4911`
+- [x] Прочитать `ngx_http_stats_zone_shctx_t` — убедиться что `stats_count` это `ngx_uint_t` (не atomic) — подтверждено: `ngx_uint_t stats_count` (`src/http/ngx_http_core_module.h:211`)
+- [x] Проверить нет ли `ngx_atomic_t` для `stats_count` — если есть, стратегия stale-read меняется — НЕ atomic; `lock` это `ngx_atomic_t` (line 212), `stats_count` — обычный `ngx_uint_t`. Стратегия stale-read валидна
+- [x] Подтвердить: lock-upgrade примитива нет (`ngx_rwlock_downgrade` = wlock→rlock, не наш случай); именно поэтому паттерн unlock→wlock→recheck — единственный корректный путь — подтверждено: `src/core/ngx_rwlock.h` экспортирует только wlock/rlock/unlock/downgrade; downgrade это wlock→1reader (`ngx_rwlock.c:100-106`), upgrade rlock→wlock отсутствует
+- [x] Зафиксировать точные номера строк для патча — функция: `ngx_http_request.c:4839-4911`; текущий wlock на 4873; lookup 4875; insert-блок 4877-4902; unlock 4908; return 4910. Точка патча: после `hash = ngx_crc32_short(...)` (line 4871)
+
+### Task 2: Реализовать патч
+
+**Files:**
+- Modify: `src/http/ngx_http_request.c`
+
+- [ ] Заменить тело функции после `hash = ngx_crc32_short(...)` согласно Solution Overview
+- [ ] Ветка ①: `ngx_rwlock_rlock` → lookup → `ngx_rwlock_unlock` → early return если found
+- [ ] Ветка ②: проверить `zone->sh->stats_count >= zone->count` без lock → `return zone->sh->first_node`
+- [ ] Ветка ③: `ngx_rwlock_wlock` → re-lookup (double-check) → insert если NULL → `ngx_rwlock_unlock`
+- [ ] Убедиться что все exit path'ы вызывают unlock (нет leak'ов lock'а)
+- [ ] Проверить `NGX_HTTP_SSL` conditional внутри insert — сохранить без изменений
+
+### Task 3: Собрать локально
+
+**Files:**
+- Read: `auto/configure` (флаги сборки)
+
+- [ ] Установить зависимости если нужны: `libpcre2-dev libssl-dev zlib1g-dev` (или brew-аналоги на macOS)
+- [ ] Сконфигурировать минимальную сборку: `./configure --with-http_v2_module --with-http_ssl_module --with-pcre`
+- [ ] `make -j$(nproc)` — убедиться что компилируется без warnings/errors
+- [ ] Исправить любые compiler warnings в изменённом коде
+
+### Task 4: Аудит через /nginx-c-audit
+
+**Files:**
+- Read: изменённый `src/http/ngx_http_request.c`
+
+- [ ] Запустить `/nginx-c-audit` на патч с фокусом на: lock leaks, memory ordering, rbtree traversal safety under rlock
+- [ ] Проверить: корректна ли ветка ② без memory barrier (x86 TSO model vs ARM/POWER)
+- [ ] Проверить: нет ли ABA-проблемы при lookup под rlock → wlock upgrade
+- [ ] Исправить все findings High/Medium severity из аудита
+- [ ] Задокументировать accepted Low severity findings с обоснованием
+
+### Task 5: Написать нагрузочный тест
+
+**Files:**
+- Create: `misc/bench-status-zone-rlock.sh`
+
+- [ ] Написать скрипт: запускает локальный angie с конфигом `status_zone $host zone=bench:1000`
+- [ ] Конфиг для теста: 40 workers, keyed status_zone, location / → return 200
+- [ ] wrk test 1: один хост (`-H "Host: example.com"`) — baseline single-host throughput
+- [ ] wrk test 2: 1000 разных хостов (`-H "Host: host-${RANDOM}.example.com"`) — zone fill stress
+- [ ] wrk test 3: параллельный scrape (`curl /api/` в фоне) + трафик — scrape+traffic coexistence
+- [ ] Записать результаты: req/s и p99 для unpatched vs patched
+- [ ] Ожидаемый результат: ≥10% throughput gain при 40 workers × known hosts
+
+### Task 6: Добавить тест корректности
+
+**Files:**
+- Create: `tests/status_zone_rlock.t` (если проект использует `.t` perl test files)
+
+- [ ] Изучить `tests/api_http_status_zone.t` как образец (файлы: `api_h2_status_zone.t`, `api_stream_status_zone.t`)
+- [ ] Тест: keyed `status_zone $host`, N последовательных запросов с разными Host → счётчики per-host корректны
+- [ ] Тест: zone at cap → overflow запросы без crash, маппятся на first_node
+- [ ] Примечание: race condition (два worker'а вставляют одновременно) через Test::Nginx не тестируется — single-client framework. Race-closure доказывается кодом + аудитом (/nginx-c-audit).
+- [ ] Запустить `prove tests/status_zone_rlock.t` — все тесты проходят
+
+### Task 7: Подготовить upstream MR
+
+**Files:**
+- Create: `docs/plans/status-zone-rlock-commit-message.md` (временный, для черновика)
+
+- [ ] Написать commit message: краткое описание проблемы, решения, correctness argument
+- [ ] `git diff` — проверить что патч минимален (только `ngx_http_request.c`)
+- [ ] Создать ветку: `git checkout -b fix/status-zone-rlock-fastpath`
+- [ ] Commit: `git commit -m "http: use rlock fast-path in ngx_http_get_stats_zone"`
+- [ ] Подготовить описание MR: воспроизведение проблемы (perf числа), решение, инварианты корректности, bench results
+- [ ] В MR явно указать: патч tied to no-eviction invariant. Если maintainers захотят LRU — fast-path нужно убрать или перейти на refcount/RCU. Предложить: при добавлении LRU использовать atomic refcount на узле (evictor ждёт refcount==0)
+
+### Task 8: Verify acceptance criteria
+
+- [ ] Код компилируется без warnings: `make -j$(nproc) 2>&1 | grep -E 'warning|error'`
+- [ ] Все существующие тесты проходят: `prove tests/`
+- [ ] Новый тест `status_zone_rlock.t` проходит
+- [ ] Benchmark показывает ожидаемый прирост (≥10% при known-hosts scenario)
+- [ ] Аудит /nginx-c-audit: нет High severity findings
+- [ ] Lock leaks: проверить все exit path'ы в патче (grep на unlock)
+
+### Task 9: [Final] Документация и cleanup
+
+- [ ] Добавить комментарий в код: rlock safe ТОЛЬКО пока нет LRU-вытеснения (arena invariant). Если eviction добавят — fast-path must revert to wlock or adopt RCU/hazard pointers. Пример:
+  ```c
+  /* rlock fast-path: safe because stats nodes are never freed
+   * (arena, no rbtree_delete). If LRU eviction is added later,
+   * revert to wlock or use RCU to protect the found pointer. */
+  ```
+- [ ] Обновить `CHANGES` если upstream принимает патч
+- [ ] `mkdir -p docs/plans/completed` и переместить план
+
+## Post-Completion
+
+**Deploy на production:**
+- Deploy только через официальный пакет (apt/deb); не деплоить самосборный бинарь на prod
+- Предложить патч в webserver-llc/angie upstream через GitLab MR
+- После merge: дождаться официального релиза и обновить пакет на 83.147.209.3
+
+**Verification на production:**
+- После обновления: uprobe на `ngx_rwlock_wlock` в angie процессах
+- Ожидаемо: count wlock вызовов падает до ~0 (только новые хосты после restart'а)
+- perf profile: `ngx_rwlock_wlock` должна исчезнуть из top-10
+
+**Альтернатива если upstream не принимает:**
+- Option B (config-only): шардирование `server_zone` на N зон — нет изменений кода
+- Описание: `ddos2/docs/review-performance-l1-angie.md`, Appendix B
