@@ -96,6 +96,22 @@ in_scope() {
     ' "$logf"
 }
 
+# require_nonempty_log <tool> <logpath> : guard against a vacuous green when the
+# `tee` leg of an analyzer pipeline fails (e.g. $RESULTS unwritable or full). A
+# genuine run — even a clean one — always emits non-empty log output (headers,
+# progress, "no findings" lines), so a missing or zero-byte log reliably means
+# the analyzer/tee never produced output. Fail CLOSED: set overall_rc=1 and
+# return non-zero so the caller can skip the (meaningless) scoped gate.
+require_nonempty_log() {
+    local tool="$1" logf="$2"
+    if [ ! -s "$logf" ]; then
+        echo "BLOCKING: analyzer ${tool} produced no log output — tee failed or analyzer never ran; failing closed (expected ${logf})" >&2
+        overall_rc=1
+        return 1
+    fi
+    return 0
+}
+
 configure_nginx() {
     local cc="$1"
     local extra_cflags="${2:-}"
@@ -138,6 +154,9 @@ run_scan_build() {
       make -j"$(nproc)" \
       2>&1 | tee "$RESULTS/scan-build.log"
     rc=${PIPESTATUS[0]}
+    if ! require_nonempty_log scan-build "$RESULTS/scan-build.log"; then
+        return
+    fi
     if [ "$rc" -ne 0 ]; then
         local bugs
         bugs=$(grep -Eo '[0-9]+ bugs? found' "$RESULTS/scan-build.log" | tail -1 || true)
@@ -172,8 +191,25 @@ run_clang_tidy() {
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/clang-tidy.log"
     rc=${PIPESTATUS[0]}
+    if ! require_nonempty_log clang-tidy "$RESULTS/clang-tidy.log"; then
+        return
+    fi
     if [ "$rc" -ne 0 ] && ! grep -qE 'warning:|error:|note:' "$RESULTS/clang-tidy.log"; then
         echo "BLOCKING: clang-tidy exited $rc with NO diagnostics — analyzer crashed or failed to load the translation unit (check $RESULTS/clang-tidy.log)" >&2
+        overall_rc=1
+        return
+    fi
+    # FAIL CLOSED on a translation-unit processing failure, INDEPENDENT of rc and
+    # of the scoped-findings gate. clang-tidy returns non-zero both for genuine
+    # findings (-warnings-as-errors) AND for real failures (could not load/parse
+    # the TU); a TU-load failure that still emits an UNSCOPED `error:` line would
+    # otherwise slip past the "no diagnostics" branch above and reach the scoped
+    # gate with overall_rc=0 — a false green, since our function was never
+    # analysed. These markers are the genuine clang/clang-tidy fatal phrases and
+    # are distinct from normal warning:/bugprone-*/in-scope findings, so they do
+    # not false-positive on a real scoped finding.
+    if grep -qE 'error: unable to handle compilation|Error while processing|unable to handle compilation|error: no such file or directory|error: cannot open|clang-diagnostic-error|Found compiler error\(s\)' "$RESULTS/clang-tidy.log"; then
+        echo "BLOCKING: clang-tidy could not process the translation unit — failing closed (check $RESULTS/clang-tidy.log)" >&2
         overall_rc=1
         return
     fi
@@ -211,6 +247,9 @@ run_cppcheck() {
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/cppcheck.log"
     rc=${PIPESTATUS[0]}
+    if ! require_nonempty_log cppcheck "$RESULTS/cppcheck.log"; then
+        return
+    fi
     if [ "$rc" -ne 0 ]; then
         echo "BLOCKING: cppcheck exited $rc — analyzer failed to run (check $RESULTS/cppcheck.log)" >&2
         overall_rc=1
@@ -247,6 +286,9 @@ run_gcc_fanalyzer() {
     local rc
     make -j"$(nproc)" 2>&1 | tee "$RESULTS/gcc-fanalyzer.log"
     rc=${PIPESTATUS[0]}
+    if ! require_nonempty_log gcc-fanalyzer "$RESULTS/gcc-fanalyzer.log"; then
+        return
+    fi
     if [ "$rc" -ne 0 ]; then
         echo "BLOCKING: gcc -fanalyzer build exited $rc — compile/make failed, analysis incomplete (check $RESULTS/gcc-fanalyzer.log)" >&2
         overall_rc=1
@@ -283,6 +325,9 @@ run_flawfinder() {
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/flawfinder.log"
     rc=${PIPESTATUS[0]}
+    if ! require_nonempty_log flawfinder "$RESULTS/flawfinder.log"; then
+        return
+    fi
     if [ "$rc" -ne 0 ]; then
         echo "BLOCKING: flawfinder exited $rc — analyzer crashed or failed to run (check $RESULTS/flawfinder.log)" >&2
         overall_rc=1
