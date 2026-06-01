@@ -159,16 +159,18 @@ run_clang_tidy() {
     # Analyse the single core file via compile_commands. -clang-analyzer-...
     # insecureAPI.DeprecatedOrUnsafeBufferHandling is disabled (it flags every
     # memcpy/memset; core uses them everywhere).
+    # FAIL CLOSED on a tool-EXECUTION failure (crash / can't load the TU),
+    # distinct from "ran and emitted diagnostics". clang-tidy returns non-zero
+    # when it prints diagnostics OR when it genuinely fails; only the latter
+    # (non-zero with NO diagnostic line at all) means the analysis did not run.
+    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
+    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
+    local rc
     clang-tidy \
       --checks='-*,clang-analyzer-*,cert-*,bugprone-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling' \
       -p "${NGINX_SRC}/compile_commands.json" \
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/clang-tidy.log"
-    # FAIL CLOSED on a tool-EXECUTION failure (crash / can't load the TU),
-    # distinct from "ran and emitted diagnostics". clang-tidy returns non-zero
-    # when it prints diagnostics OR when it genuinely fails; only the latter
-    # (non-zero with NO diagnostic line at all) means the analysis did not run.
-    local rc
     rc=${PIPESTATUS[0]}
     if [ "$rc" -ne 0 ] && ! grep -qE 'warning:|error:|note:' "$RESULTS/clang-tidy.log"; then
         echo "BLOCKING: clang-tidy exited $rc with NO diagnostics — analyzer crashed or failed to load the translation unit (check $RESULTS/clang-tidy.log)" >&2
@@ -190,6 +192,12 @@ run_clang_tidy() {
 
 run_cppcheck() {
     echo "=== cppcheck ==="
+    # FAIL CLOSED on a tool-EXECUTION failure. cppcheck exits 0 even when it
+    # reports findings (we do NOT pass --error-exitcode), so any non-zero rc here
+    # means cppcheck itself failed to run — the analysis is invalid, fail closed.
+    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
+    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
+    local rc
     cppcheck \
       -j "$(nproc)" \
       --enable=warning,performance,portability,style \
@@ -202,10 +210,6 @@ run_cppcheck() {
       --template='{file}:{line}: [{severity}] {id}: {message}' \
       "$TARGET_FILE" \
       2>&1 | tee "$RESULTS/cppcheck.log"
-    # FAIL CLOSED on a tool-EXECUTION failure. cppcheck exits 0 even when it
-    # reports findings (we do NOT pass --error-exitcode), so any non-zero rc here
-    # means cppcheck itself failed to run — the analysis is invalid, fail closed.
-    local rc
     rc=${PIPESTATUS[0]}
     if [ "$rc" -ne 0 ]; then
         echo "BLOCKING: cppcheck exited $rc — analyzer failed to run (check $RESULTS/cppcheck.log)" >&2
@@ -234,12 +238,14 @@ run_gcc_fanalyzer() {
         return
     fi
     cd "$NGINX_SRC"
-    make -j"$(nproc)" 2>&1 | tee "$RESULTS/gcc-fanalyzer.log"
     # FAIL CLOSED on a build/analyzer execution failure. -fanalyzer runs as part
     # of the compile; the build is configured -Wno-error, so a non-zero make rc
     # means a hard compile/make failure, not a warning. If the build didn't
     # complete, the analysis is incomplete — a green gate would be false.
+    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
+    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
     local rc
+    make -j"$(nproc)" 2>&1 | tee "$RESULTS/gcc-fanalyzer.log"
     rc=${PIPESTATUS[0]}
     if [ "$rc" -ne 0 ]; then
         echo "BLOCKING: gcc -fanalyzer build exited $rc — compile/make failed, analysis incomplete (check $RESULTS/gcc-fanalyzer.log)" >&2
@@ -267,13 +273,15 @@ run_flawfinder() {
     echo "=== flawfinder ==="
     # flawfinder scans the whole core file; we gate only on level>=4 findings
     # INSIDE the function. --error-level is not used (it would fire file-wide).
-    flawfinder --columns --context --minlevel=1 \
-      "$TARGET_FILE" \
-      2>&1 | tee "$RESULTS/flawfinder.log"
     # FAIL CLOSED on a tool-EXECUTION failure. --error-level is intentionally NOT
     # passed (it would gate file-wide), so flawfinder exits 0 even when it lists
     # hits; any non-zero rc here means flawfinder itself crashed — fail closed.
+    # NOTE: declare rc BEFORE the pipeline — a `local` between the pipeline and
+    # the PIPESTATUS read would reset PIPESTATUS and capture local's rc (0).
     local rc
+    flawfinder --columns --context --minlevel=1 \
+      "$TARGET_FILE" \
+      2>&1 | tee "$RESULTS/flawfinder.log"
     rc=${PIPESTATUS[0]}
     if [ "$rc" -ne 0 ]; then
         echo "BLOCKING: flawfinder exited $rc — analyzer crashed or failed to run (check $RESULTS/flawfinder.log)" >&2
