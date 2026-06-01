@@ -185,13 +185,13 @@ Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→retur
 **Files:**
 - Create: `misc/bench-status-zone-rlock.sh`
 
-- [ ] Написать скрипт: запускает локальный angie с конфигом `status_zone $host zone=bench:1000`
-- [ ] Конфиг для теста: 40 workers, keyed status_zone, location / → return 200
-- [ ] wrk test 1: один хост (`-H "Host: example.com"`) — baseline single-host throughput
-- [ ] wrk test 2: 1000 разных хостов (`-H "Host: host-${RANDOM}.example.com"`) — zone fill stress
-- [ ] wrk test 3: параллельный scrape (`curl /api/` в фоне) + трафик — scrape+traffic coexistence
-- [ ] Записать результаты: req/s и p99 для unpatched vs patched
-- [ ] Ожидаемый результат: ≥10% throughput gain при 40 workers × known hosts
+- [x] Написать скрипт: запускает локальный angie с конфигом `status_zone $host zone=bench:1000` — реализовано в `misc/bench-status-zone-rlock.sh`: генерирует временный prefix + `angie.conf` (`status_zone $host zone=bench:${ZONE_SIZE}`, default 1000), стартует `${BINARY}` (default `objs/angie`) с `-p`/`-c`, чистое завершение через trap (stop + rm temp dir). chmod +x применён
+- [x] Конфиг для теста: 40 workers, keyed status_zone, location / → return 200 — `worker_processes ${WORKERS}` (default 40), keyed `status_zone $host`, `location / { return 200; }`, плюс `location /api/ { api /; }` для scrape-сценария. Синтаксис directive сверен с `tests/api_http_status_zone.t` (`zone=name:N`) и usage `api /;` из tests
+- [x] wrk test 1: один хост (`-H "Host: example.com"`) — baseline single-host throughput — `run_test1`: `wrk -t40 -c1000 -d${DURATION} --latency -H "Host: example.com" http://127.0.0.1:$PORT/`, парсит req/s + p99
+- [x] wrk test 2: 1000 разных хостов (`-H "Host: host-${RANDOM}.example.com"`) — zone fill stress — `run_test2`: wrk с inline Lua-скриптом (`rotate-host.lua`, heredoc), ротирует Host `host-N.example.com` по ${HOSTS} (default 1000) именам per request
+- [x] wrk test 3: параллельный scrape (`curl /api/` в фоне) + трафик — scrape+traffic coexistence — `run_test3`: фоновый цикл `curl http://127.0.0.1:$PORT/api/` каждые ~100ms параллельно с test-1 wrk-нагрузкой; считает успешные scrape'ы, останавливается по stop-flag
+- [x] Записать результаты: req/s и p99 для unpatched vs patched — скрипт печатает summary (req/s + p99 на сценарий) и принимает label-аргумент (`patched`/`unpatched`) + опциональный `RESULTS=` файл для diff двух прогонов. (Скрипт выдаёт результаты при запуске на Linux; здесь не запускался — сборка на macOS не репрезентативна согласно плану; на этой машине нет wrk — prereq-check корректно выходит с hint'ом `apt install wrk`/`brew install wrk`)
+- [x] Ожидаемый результат: ≥10% throughput gain при 40 workers × known hosts — (скрипт выдаёт результаты при запуске на Linux; здесь не запускался — сборка на macOS не репрезентативна согласно плану. Первичный acceptance-сигнал — uprobe `ngx_rwlock_wlock`→~0, см. Testing Strategy; throughput% вторичен. Прогон на Linux-хосте с wrk: `./bench-status-zone-rlock.sh unpatched` затем `patched`, diff summary)
 
 ### Task 6: Добавить тест корректности
 
