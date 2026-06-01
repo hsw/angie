@@ -164,10 +164,10 @@ Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→retur
 **Files:**
 - Read: `auto/configure` (флаги сборки)
 
-- [ ] Установить зависимости если нужны: `libpcre2-dev libssl-dev zlib1g-dev` (или brew-аналоги на macOS)
-- [ ] Сконфигурировать минимальную сборку: `./configure --with-http_v2_module --with-http_ssl_module --with-pcre`
-- [ ] `make -j$(nproc)` — убедиться что компилируется без warnings/errors
-- [ ] Исправить любые compiler warnings в изменённом коде
+- [x] Установить зависимости если нужны: `libpcre2-dev libssl-dev zlib1g-dev` (или brew-аналоги на macOS) — уже установлены через brew: pcre2 (`/opt/homebrew/opt/pcre2`), openssl@3 (`/opt/homebrew/opt/openssl@3`), zlib (`/opt/homebrew/opt/zlib`). Доп. установка не потребовалась
+- [x] Сконфигурировать минимальную сборку: `./configure --with-http_v2_module --with-http_ssl_module --with-pcre` — фактически использованы доп. флаги для brew-путей на macOS: `./configure --with-http_v2_module --with-http_ssl_module --with-pcre --with-cc-opt="-I/opt/homebrew/opt/openssl@3/include -I/opt/homebrew/opt/pcre2/include -I/opt/homebrew/opt/zlib/include" --with-ld-opt="-L/opt/homebrew/opt/openssl@3/lib -L/opt/homebrew/opt/pcre2/lib -L/opt/homebrew/opt/zlib/lib"`. Configure summary: system PCRE2 + OpenSSL + zlib, ok
+- [x] `make -j$(nproc)` — убедиться что компилируется без warnings/errors — выполнено `make -j$(sysctl -n hw.ncpu)` (10 ядер). `src/http/ngx_http_request.c` скомпилирован с `-Wall -Wextra -Wpointer-arith -Wconditional-uninitialized -Werror` БЕЗ предупреждений/ошибок (`-Werror` прервал бы сборку при любом warning). Полный бинарь `objs/angie` слинкован успешно (exit 0). Единственное сообщение — несвязанный `ld: warning: search path '/opt/homebrew/opt/zlib/lib' not found` (quirk пути линкера, zlib слинкован через `-lz`; не относится к нашему коду)
+- [x] Исправить любые compiler warnings в изменённом коде — warnings в `ngx_http_get_stats_zone` отсутствуют, исправлять нечего
 
 ### Task 4: Аудит через /nginx-c-audit
 
