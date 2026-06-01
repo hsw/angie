@@ -2,15 +2,23 @@
 #
 # Case 40: zone-at-cap OVERFLOW (branch 2, lockless first_node).
 #
-# Sends requests across MORE distinct hosts than the zone can hold. The zone is
-# `status_zone $host zone=perhost:50`, so it holds the "perhost" aggregate node
-# PLUS up to 50 distinct host nodes. We flood OVERFLOW=70 distinct hosts back to
-# back: the first 50 get their own zone (branches 3/1), and every host past the
-# cap takes branch 2 — `stats_count >= count` returns first_node WITHOUT a lock,
-# folding into the "perhost" aggregate. Asserts:
+# Drives a DEDICATED small zone reached only by this case: the `*.cap.test`
+# server runs `status_zone $host zone=capzone:5`, so it holds the "capzone"
+# zone-name aggregate node (first_node) PLUS up to CAP=5 distinct host nodes
+# (internally count = 5 + 1; see ngx_http_core_status_zone()). Because no other
+# case touches this zone, its fill is deterministic.
+#
+# We flood OVERFLOW=30 distinct hosts (host-1.cap.test .. host-30.cap.test),
+# each exactly once. The first 5 distinct hosts insert their own zone (branches
+# 3/1); every host past the cap takes branch 2 — `stats_count >= count` returns
+# first_node WITHOUT a lock — folding into the "capzone" aggregate. Asserts:
 #   (a) no crash and EVERY response stays 200 across the overflow flood,
-#   (b) the number of distinct per-host server zones never exceeds the cap (50),
-#   (c) the server is still alive afterward (a fresh GET / -> 200).
+#   (b) the zone fills to EXACTLY the cap — distinct per-host zones == CAP (this
+#       positively proves the zone actually reached its cap so branch 2 fired,
+#       not merely "<= CAP" which passes even when the cap is never reached),
+#   (c) the "capzone" aggregate (first_node) absorbed the overflow: its
+#       requests.total == OVERFLOW - CAP (every over-cap host folded onto it),
+#   (d) the server is still alive afterward (a fresh GET / -> 200).
 #
 # Exported by run.sh: CONTAINER, BASE_URL, IMAGE.
 
@@ -20,15 +28,16 @@ set -uo pipefail
 
 . "$(dirname "$0")/../lib/_caselib.sh"
 
-CAP=50                  # max distinct host zones (matches zone=perhost:50)
-OVERFLOW=70             # > CAP, forces branch 2 for the last ~20 hosts
+CAP=5                    # distinct host zones the zone can hold (matches capzone:5)
+OVERFLOW=30             # >> CAP, guarantees the cap is reached and branch 2 fires
+OVERFLOW_REQS=$((OVERFLOW - CAP))   # requests expected to fold onto first_node
 
 codes_file="$(mktemp)"
 trap 'rm -f "$codes_file"' EXIT
 
 for i in $(seq 1 "$OVERFLOW"); do
     curl -s -o /dev/null -w '%{http_code}\n' \
-        -H "Host: host-${i}.cap.example" "$BASE_URL/" >> "$codes_file"
+        -H "Host: host-${i}.cap.test" "$BASE_URL/" >> "$codes_file"
 done
 
 total="$(wc -l < "$codes_file" | tr -d ' ')"
@@ -49,35 +58,45 @@ else
     fail "$(printf 'not all overflow responses were 200 (%s/%s)' "$n200" "$OVERFLOW")"
 fi
 
-# --- distinct host zones must not exceed the cap --------------------------
-# Count how many of our host-N.cap.example keys made it into their own zone.
-# Past the cap, branch 2 folds extra hosts into the "perhost" aggregate, so the
-# count of OWN zones must be <= CAP.
+# --- the zone must fill to EXACTLY the cap ---------------------------------
+# Count how many host-N.cap.test keys got their own zone. With OVERFLOW >> CAP
+# and a dedicated zone, this must equal CAP exactly: anything less means the cap
+# was never reached (branch 2 never fired — a vacuous test); anything more means
+# the cap was not enforced.
 json="$(curl -s "$BASE_URL/status/http/server_zones/" || true)"
 own=0
 for i in $(seq 1 "$OVERFLOW"); do
-    if printf '%s' "$json" | json_zone_present "host-${i}.cap.example"; then
+    if printf '%s' "$json" | json_zone_present "host-${i}.cap.test"; then
         own=$((own + 1))
     fi
 done
 
 printf 'status: %s distinct host zones materialised (cap=%s)\n' "$own" "$CAP"
 
-if [ "$own" -le "$CAP" ]; then
-    pass "$(printf 'distinct host zones (%s) did not exceed cap (%s) — branch 2 held' "$own" "$CAP")"
+if [ "$own" -eq "$CAP" ]; then
+    pass "$(printf 'distinct host zones == cap (%s) — zone fully filled, branch 2 fired' "$own")"
 else
-    fail "$(printf 'distinct host zones (%s) EXCEEDED cap (%s) — cap not enforced' "$own" "$CAP")"
+    fail "$(printf 'distinct host zones (%s) != cap (%s) — cap not reached/enforced' "$own" "$CAP")"
 fi
 
-# The "perhost" aggregate node must exist (overflow hosts fold into it).
-if printf '%s' "$json" | json_zone_present "perhost"; then
-    pass "'perhost' aggregate zone present (overflow folded into first_node)"
+# --- the aggregate (first_node) must have absorbed the overflow -----------
+# Every host past the cap routed to first_node, the "capzone" zone-name
+# aggregate. Its requests.total must equal the number of over-cap requests.
+# THIS is what proves overflow actually routed to first_node (branch 2), not
+# just that distinct zones were capped.
+agg="$(printf '%s' "$json" | json_zone_requests "capzone")"
+agg="${agg:-MISSING}"
+
+printf 'status: capzone aggregate requests.total = %s (expected %s)\n' "$agg" "$OVERFLOW_REQS"
+
+if [ "$agg" = "$OVERFLOW_REQS" ]; then
+    pass "$(printf 'capzone aggregate absorbed overflow (requests.total == %s)' "$OVERFLOW_REQS")"
 else
-    fail "'perhost' aggregate zone missing"
+    fail "$(printf 'capzone aggregate did not absorb overflow (total=%s, expected %s)' "$agg" "$OVERFLOW_REQS")"
 fi
 
 # --- liveness: server still serving after the overflow --------------------
-code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: liveness.cap.example' "$BASE_URL/" || echo 000)"
+code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: liveness.cap.test' "$BASE_URL/" || echo 000)"
 if [ "$code" = "200" ]; then
     pass "server alive after overflow (GET / -> 200)"
 else

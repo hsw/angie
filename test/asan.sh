@@ -21,8 +21,10 @@
 #       - the function-pointer-cast class (fires for every module via core's
 #         generic handler casts);
 #       - any finding whose source location is core src/ (core, http, event, os)
-#         OTHER than ngx_http_request.c (the file we patched). A runtime error in
-#         ngx_http_request.c is treated as REAL (the patched function lives there).
+#         OTHER than the two files this patch touches. A runtime error in
+#         ngx_http_request.c (home of ngx_http_get_stats_zone, the patched
+#         function) OR ngx_http_core_module.c (home of stats_count / first_node /
+#         the status_zone init the patch interacts with) is treated as REAL.
 #   * Fails closed if zero HTTP traffic succeeded.
 #
 # All four cases drive the patched path: single-host fast path (20), multi-host
@@ -141,23 +143,25 @@ fi
 # classify by that path:
 #   * the function-pointer-cast class fires from core's generic handler casts
 #     for EVERY module — pure core noise;
-#   * any runtime error anchored in core src (core/event/os, OR http/ EXCEPT
-#     ngx_http_request.c) is core noise;
-#   * a runtime error in ngx_http_request.c — where the patched function lives —
-#     is a REAL finding.
+#   * any runtime error anchored in core src (core/event/os, OR http/ EXCEPT the
+#     two patched-interacting files) is core noise;
+#   * a runtime error in ngx_http_request.c (the patched function) OR
+#     ngx_http_core_module.c (stats_count / first_node / status_zone init the
+#     patch interacts with) is a REAL finding.
 ubsan_real="$(grep -E 'runtime error:' "$SAN_OUT" 2>/dev/null \
     | grep -v 'call to function .* through pointer to incorrect function type' \
     | grep -vE '(^|[[:space:]/])src/(core|event|os)/' \
     | grep -vE '(^|[[:space:]/])src/http/(modules/|v2/)?[a-z0-9_]*\.c' \
     || true)"
-# Re-include any ngx_http_request.c finding the broad http filter above removed.
+# Re-include any finding in the two files the broad http filter above removed
+# but that we treat as REAL: ngx_http_request.c and ngx_http_core_module.c.
 ubsan_req="$(grep -E 'runtime error:' "$SAN_OUT" 2>/dev/null \
-    | grep -E 'ngx_http_request\.c:' || true)"
+    | grep -E '(ngx_http_request|ngx_http_core_module)\.c:' || true)"
 ubsan_real="$(printf '%s\n%s\n' "$ubsan_real" "$ubsan_req" | grep -E 'runtime error:' | sort -u || true)"
 ubsan_noise="$(grep -cE 'runtime error:' "$SAN_OUT" 2>/dev/null || true)"
 
 if [ -n "$ubsan_real" ]; then
-    echo "--- UBSan runtime error(s) in the patched core file ---"
+    echo "--- UBSan runtime error(s) in the patched core file(s) ---"
     printf '%s\n' "$ubsan_real" | head -20
     found_real=1
 fi
