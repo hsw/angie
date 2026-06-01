@@ -227,14 +227,15 @@ Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→retur
 
 ### Task 9: [Final] Документация и cleanup
 
-- [ ] Добавить комментарий в код: rlock safe ТОЛЬКО пока нет LRU-вытеснения (arena invariant). Если eviction добавят — fast-path must revert to wlock or adopt RCU/hazard pointers. Пример:
+- [x] Добавить комментарий в код: rlock safe ТОЛЬКО пока нет LRU-вытеснения (arena invariant). Если eviction добавят — fast-path must revert to wlock or adopt RCU/hazard pointers. Пример:
   ```c
   /* rlock fast-path: safe because stats nodes are never freed
    * (arena, no rbtree_delete). If LRU eviction is added later,
    * revert to wlock or use RCU to protect the found pointer. */
   ```
-- [ ] Обновить `CHANGES` если upstream принимает патч
-- [ ] `mkdir -p docs/plans/completed` и переместить план
+  — Уже добавлен в Task 4 (audit pass), `src/http/ngx_http_request.c:4873-4879`. Комментарий покрывает ОБА требования: (1) no-eviction reason — "rlock is safe here only because stats nodes are never freed (arena bump-allocator, no ngx_rbtree_delete)"; (2) LRU caveat — "If LRU eviction is ever added, this fast path must revert to wlock or adopt RCU/hazard pointers". Правка не требовалась, исходник не менялся
+- [x] Обновить `CHANGES` если upstream принимает патч — N/A — upstream not yet submitted/accepted (deferred per user); CHANGES is maintainer/release-owned, no entry added
+- [x] `mkdir -p docs/plans/completed` и переместить план — docs/plans/completed/ created; physical move deferred to end-of-run to keep PLAN_FILE_PATH stable for review/finalize phases
 
 ## Post-Completion
 
