@@ -1,0 +1,82 @@
+# Dockerfile.valgrind — Valgrind memcheck variant of the Angie rlock
+# status_zone fast-path build.
+#
+# Builds ANGIE itself from the LOCAL patched source with gcc and
+# `-O0 -g -fno-omit-frame-pointer` so valgrind sees core symbols directly and
+# reports per-request leaks / invalid accesses with readable frames in the
+# patched path (ngx_http_get_stats_zone). Catches:
+#   * definite/indirect leaks around the per-host stats node / key copy
+#   * invalid reads/writes and uninitialised-value use in the lookup/insert
+#
+# This is the Angie full-source build (NOT --add-module). Because the cases are
+# HOST-driven over HTTP they cannot run inside the container; test/valgrind.sh
+# boots this image with a sleep entrypoint, wraps angie under a valgrind shim,
+# starts it daemon-on, runs a small pure-HTTP case subset from the host, then
+# `angie -s quit` flushes per-pid valgrind logs which the driver gates.
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# gcc toolchain + valgrind; rest mirror test/Dockerfile's build deps.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl gcc make libc-dev \
+        valgrind \
+        libpcre2-dev zlib1g-dev libssl-dev; \
+    rm -rf /var/lib/apt/lists/*
+
+# man/ and html/ are required by the default `make`/`make install` (manpage +
+# html docs).
+WORKDIR /usr/src/angie
+COPY auto      ./auto
+COPY conf      ./conf
+COPY src       ./src
+COPY man       ./man
+COPY html      ./html
+COPY configure ./configure
+
+# Static debug build.
+#   -O0 : valgrind's leak/uninit attribution is sharpest with no optimisation.
+#   -g -fno-omit-frame-pointer : readable stacks.
+#   -DNGX_DEBUG_PALLOC=1 : each pool allocation hits ngx_alloc()/free() so
+#       valgrind tracks per-allocation lifetime (otherwise pool-backed memory
+#       looks like one big block and per-request leaks are invisible).
+#   -Wno-error : core warnings under gcc must not abort the build.
+RUN set -eux; \
+    ./configure \
+        --prefix=/etc/angie \
+        --sbin-path=/usr/sbin/angie \
+        --conf-path=/etc/angie/angie.conf \
+        --pid-path=/run/angie.pid \
+        --error-log-path=/var/log/angie/error.log \
+        --http-log-path=/var/log/angie/access.log \
+        --modules-path=/usr/lib/angie/modules \
+        --with-http_v2_module \
+        --with-http_ssl_module \
+        --with-pcre \
+        --with-cc-opt="-O0 -g -fno-omit-frame-pointer -DNGX_DEBUG_PALLOC=1 -Wno-error"; \
+    make -j"$(nproc)"; \
+    test -f objs/angie; \
+    make install; \
+    /usr/sbin/angie -V 2>&1; \
+    mkdir -p /var/log/angie
+
+COPY test/conf/angie.conf /etc/angie/angie.conf
+
+# Suppressions for Angie/nginx-core "free everything on process exit" startup
+# pools that show up as definite/indirect leaks but are not defects. Anchored on
+# core frames only — never the patched function. See the file for per-stanza notes.
+COPY test/docker/valgrind.supp /etc/valgrind.supp
+
+# Gate helper at a stable path (used by test/valgrind.sh after docker cp).
+COPY test/check-valgrind-log.sh /usr/local/bin/check-valgrind-log.sh
+RUN chmod +x /usr/local/bin/check-valgrind-log.sh
+
+EXPOSE 80
+STOPSIGNAL SIGQUIT
+# Default CMD runs angie in the foreground for ad-hoc `docker run` inspection;
+# test/valgrind.sh overrides the entrypoint with `sleep infinity` and drives
+# everything via docker exec.
+CMD ["angie", "-g", "daemon off;"]

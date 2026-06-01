@@ -1,0 +1,28 @@
+# Keep the Docker build context small and, critically, keep the macOS-built
+# objs/ out of the image — those are Darwin object files / a Darwin `angie`
+# binary that would shadow the Linux build inside the container and break
+# `make` (stale .o mismatch) or get copied by accident.
+#
+# Everything NOT listed here is sent to the daemon. configure needs auto/,
+# src/, conf/ and the top-level `configure` script — all of which are NOT
+# excluded below, so they are included.
+.git
+.gitignore
+.hgignore
+.hgtags
+
+# Build artifacts (Darwin) — never ship these into the Linux image.
+objs
+tmp
+**/*.o
+**/*.gcda
+**/*.gcno
+**/*.lo
+**/*.so
+
+# Tooling / planning noise.
+.claude
+docs/plans/completed
+
+# The perl Test::Nginx suite is large and irrelevant to the Docker build.
+tests

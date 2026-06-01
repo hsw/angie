@@ -1,0 +1,72 @@
+# Dockerfile.sast — static analysis image for the Angie rlock status_zone
+# fast-path patch.
+#
+# Bundles five SAST tools and builds ANGIE itself from the LOCAL patched source
+# (NOT --add-module) so the tools have the real include paths and a
+# compile_commands.json for the core file we patched:
+#   * scan-build (Clang Static Analyzer)
+#   * clang-tidy (clang-analyzer + bugprone + cert checks)
+#   * cppcheck
+#   * gcc -fanalyzer
+#   * flawfinder
+#
+# ANALYSIS TARGET: /work/angie/src/http/ngx_http_request.c — specifically the
+# function ngx_http_get_stats_zone(). That file is 4900+ lines of Angie/nginx
+# CORE we did not write, so run-sast.sh GATES ONLY on findings inside that
+# function's line range; everything else in the file is advisory.
+#
+# Run all tools:     docker run --rm -v "$PWD/tmp/sast-results:/work/sast-results" angie-sast
+# Run a single tool: docker run --rm -v "$PWD/tmp/sast-results:/work/sast-results" angie-sast cppcheck
+# Via the driver:    bash test/sast.sh
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y \
+        clang-18 \
+        clang-tools-18 \
+        clang-tidy-18 \
+        gcc \
+        bear \
+        cppcheck \
+        python3-pip \
+        libpcre2-dev libssl-dev zlib1g-dev \
+        make \
+        curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/bin/clang-18 /usr/local/bin/clang \
+    && ln -s /usr/bin/clang++-18 /usr/local/bin/clang++ \
+    && ln -s /usr/bin/clang-tidy-18 /usr/local/bin/clang-tidy \
+    && ln -s /usr/bin/scan-build-18 /usr/local/bin/scan-build \
+    && pip install --break-system-packages flawfinder
+
+RUN mkdir -p /work/sast-results
+
+# Local Angie source at /work/angie (the analysis tree). man/ is required by the
+# default `make` target (it builds the manpage).
+WORKDIR /work/angie
+COPY auto      ./auto
+COPY conf      ./conf
+COPY src       ./src
+COPY man       ./man
+COPY configure ./configure
+
+# Configure Angie (clang); bear captures compile_commands.json for clang-tidy.
+# No --add-module: this is the core build. The status_zone/api machinery is
+# built by default. -Wno-error keeps the analyzer builds from aborting.
+RUN ./configure \
+      --with-cc=clang \
+      --with-cc-opt="-Wno-error" \
+      --with-http_v2_module \
+      --with-http_ssl_module \
+      --with-pcre \
+      2>&1 | tail -20 && \
+    bear -- make -j"$(nproc)" 2>&1 | tail -10 && \
+    echo "compile_commands.json entries: $(grep -c '\"file\"' compile_commands.json || echo 0)"
+
+COPY test/docker/run-sast.sh /usr/local/bin/run-sast
+RUN chmod +x /usr/local/bin/run-sast
+
+ENTRYPOINT ["/usr/local/bin/run-sast"]
+CMD ["all"]

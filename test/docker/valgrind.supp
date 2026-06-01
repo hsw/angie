@@ -1,0 +1,76 @@
+# valgrind.supp — Valgrind suppressions for the in-container Angie build.
+#
+# Filters out the standard "free everything when the process dies" Angie/nginx-
+# CORE init-pool allocations that are not defects but show up as `definitely
+# lost`. Every stanza is anchored on core frames (ngx_create_pool / main /
+# ngx_event_process_init / ngx_set_environment / ngx_crc32_table_init) — NONE
+# wildcard over the patched status_zone path, so a real leak in
+# ngx_http_get_stats_zone() (the slab-backed per-host node / key copy) is never
+# hidden.
+#
+# Add new stanzas only for core noise actually observed firing in a
+# test/valgrind.sh run on THIS image (gcc -O0 -g, ubuntu 24.04 glibc, bundled
+# valgrind) — never broad wildcards.
+
+# Init cycle pool — allocated at startup (main -> ngx_init_cycle) and never
+# freed because the server assumes process-exit reclaims OS memory.
+{
+   angie_init_cycle_pool_create_main
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:posix_memalign
+   fun:ngx_memalign
+   fun:ngx_create_pool
+   fun:ngx_init_cycle
+   fun:main
+}
+
+# Bootstrap log/conf pool — allocated by main() directly before ngx_init_cycle
+# takes over. Distinct from the cycle pool; same "free on process exit" pattern.
+{
+   angie_bootstrap_pool_create_main
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect,possible
+   fun:posix_memalign
+   fun:ngx_memalign
+   fun:ngx_create_pool
+   fun:main
+}
+
+# Worker init: posted-event queue allocations kept alive for the process
+# lifetime. ngx_event_process_init is core, not the patched function.
+{
+   angie_event_process_init_alloc
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect,possible
+   fun:malloc
+   fun:ngx_alloc
+   fun:ngx_event_process_init
+   ...
+}
+
+# Environment strdup at worker setup, kept for the process lifetime.
+{
+   angie_set_environment_alloc
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect,possible
+   fun:malloc
+   fun:ngx_alloc
+   fun:ngx_set_environment
+   ...
+}
+
+# CRC32 lookup table — allocated once in main() (-> ngx_crc32_table_init ->
+# ngx_alloc) and kept in a global for the process lifetime; never freed.
+# Valgrind flags it "possibly lost" because the live pointers into it are
+# interior-aligned. Core, not the patched function. Anchored on
+# ngx_crc32_table_init/main.
+{
+   angie_crc32_table_init_main
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   fun:ngx_alloc
+   fun:ngx_crc32_table_init
+   fun:main
+}

@@ -1,0 +1,103 @@
+# Dockerfile.asan — AddressSanitizer + UndefinedBehaviorSanitizer variant of
+# the Angie rlock status_zone fast-path build.
+#
+# Builds ANGIE itself from the LOCAL patched source with Clang and
+# `-fsanitize=address,undefined`. Catches, in the patched path
+# (ngx_http_get_stats_zone in src/http/ngx_http_request.c):
+#   * heap buffer overflow / use-after-free / double-free            (ASan)
+#   * out-of-bounds reads/writes on the slab-backed rbtree nodes /
+#     the key memcpy in the insert branch                            (ASan)
+#   * signed-integer overflow, shift, null deref                     (UBSan)
+# under concurrent rlock traffic + scrape (the cases drive 4 workers).
+#
+# This is the Angie full-source build (NOT --add-module). The host driver
+# test/asan.sh boots a container and runs a curated subset of test/cases/*.sh
+# against it over HTTP, then cats the per-pid sanitizer logs out and gates.
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# clang/lld-18 for the sanitizer toolchain; libclang-rt-18-dev ships the
+# compiler-rt sanitizer runtime archives (libclang_rt.asan-*.a etc.) WITHOUT
+# which `-fsanitize=address,undefined` link probes fail at configure time.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl make libc-dev \
+        clang-18 lld-18 libclang-rt-18-dev \
+        libpcre2-dev zlib1g-dev libssl-dev; \
+    rm -rf /var/lib/apt/lists/*; \
+    ln -s /usr/bin/clang-18   /usr/local/bin/clang; \
+    ln -s /usr/bin/clang++-18 /usr/local/bin/clang++; \
+    ln -s /usr/bin/ld.lld-18  /usr/local/bin/ld.lld
+
+# Local Angie source (same set configure needs as test/Dockerfile). man/ and
+# html/ are required by the default `make`/`make install` (manpage + html docs).
+WORKDIR /usr/src/angie
+COPY auto      ./auto
+COPY conf      ./conf
+COPY src       ./src
+COPY man       ./man
+COPY html      ./html
+COPY configure ./configure
+
+# Build Angie with ASan + UBSan.
+#
+#   -fno-sanitize=alignment : Angie/nginx core does intentionally-unaligned
+#       word-at-a-time string scans that UBSan flags but are safe on x86_64/
+#       arm64. Without this every request drowns the log in core-only noise.
+#   -DNGX_DEBUG_PALLOC=1 : routes each pool allocation through ngx_alloc() so
+#       EACH allocation gets its own ASan redzone — overflows inside the
+#       per-host stats node / key copy become visible (otherwise only the parent
+#       pool block is red-zoned).
+#   -fno-omit-frame-pointer -g : usable stack traces.
+#   -Wno-error : clang warnings must not abort the build (the tree is -Werror).
+#
+# ASAN_OPTIONS=detect_leaks=0 is prefixed for configure: Angie's auto/ feature
+# probes compile and RUN tiny binaries; a probe "leak" under LSan would make it
+# exit nonzero and mislead configure. Same prefix/module flags as test/Dockerfile.
+RUN set -eux; \
+    ASAN_OPTIONS=detect_leaks=0 \
+    ./configure \
+        --prefix=/etc/angie \
+        --sbin-path=/usr/sbin/angie \
+        --conf-path=/etc/angie/angie.conf \
+        --pid-path=/run/angie.pid \
+        --error-log-path=/var/log/angie/error.log \
+        --http-log-path=/var/log/angie/access.log \
+        --modules-path=/usr/lib/angie/modules \
+        --with-http_v2_module \
+        --with-http_ssl_module \
+        --with-pcre \
+        --with-cc=clang \
+        --with-cc-opt="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1 -Wno-error" \
+        --with-ld-opt="-fsanitize=address,undefined -fuse-ld=lld"; \
+    make -j"$(nproc)"; \
+    test -f objs/angie; \
+    make install; \
+    /usr/sbin/angie -V 2>&1; \
+    mkdir -p /var/log/angie
+
+COPY test/conf/angie.conf /etc/angie/angie.conf
+
+# Sanitizer findings -> per-pid FILES under /tmp/sanlog via log_path. Angie
+# redirects worker stderr into the error_log very early, so any finding printed
+# to stderr would be swallowed; log_path makes ASan/UBSan write directly to
+# files the driver collects. World-writable because workers run as `nobody`.
+#
+#   detect_leaks=0  : Angie allocates startup pools (cycle/log) it never frees —
+#                     the standard "free on process exit" pattern, not a bug.
+#                     (Real per-request leaks are caught by the valgrind layer.)
+#   abort_on_error=0 / halt_on_error=0 : a finding must NOT crash the worker; we
+#                     want the server to keep serving so the case finishes and
+#                     the file is fully written. The driver gates on file
+#                     content, not exit code.
+#   print_stacktrace=1 : symbolised frames so we can tell our function from core.
+RUN mkdir -p /tmp/sanlog && chmod 0777 /tmp/sanlog
+ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=0:halt_on_error=0:log_path=/tmp/sanlog/asan:print_stacktrace=1:strict_string_checks=1:check_initialization_order=1
+ENV UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=0:abort_on_error=0:log_path=/tmp/sanlog/ubsan
+
+EXPOSE 80
+STOPSIGNAL SIGQUIT
+CMD ["angie", "-g", "daemon off;"]
