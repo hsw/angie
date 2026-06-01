@@ -198,11 +198,11 @@ Worker B: rlock→miss→unlock → wlock→HIT(A уже вставил)→retur
 **Files:**
 - Create: `tests/status_zone_rlock.t` (если проект использует `.t` perl test files)
 
-- [ ] Изучить `tests/api_http_status_zone.t` как образец (файлы: `api_h2_status_zone.t`, `api_stream_status_zone.t`)
-- [ ] Тест: keyed `status_zone $host`, N последовательных запросов с разными Host → счётчики per-host корректны
-- [ ] Тест: zone at cap → overflow запросы без crash, маппятся на first_node
-- [ ] Примечание: race condition (два worker'а вставляют одновременно) через Test::Nginx не тестируется — single-client framework. Race-closure доказывается кодом + аудитом (/nginx-c-audit).
-- [ ] Запустить `prove tests/status_zone_rlock.t` — все тесты проходят
+- [x] Изучить `tests/api_http_status_zone.t` как образец (файлы: `api_h2_status_zone.t`, `api_stream_status_zone.t`) — изучен; перенят стиль: `use lib 'lib'`, `Test::Nginx`, `Test::Utils qw/get_json/`, heredoc-конфиг с `%%TEST_GLOBALS%%`/`%%PORT_808x%%`, API на `%%PORT_8080%%` (`location /status/ { api /status/; }`), helper `get_host(uri, port, host)` через `http(...)`, проверка счётчиков через `get_json('/status/http/server_zones/')->{$host}{requests}{total}`
+- [x] Тест: keyed `status_zone $host`, N последовательных запросов с разными Host → счётчики per-host корректны — `test_per_host_counters` (zone `hosts_a:16`, порт 8081): 4 хоста × {5,3,7,1} запросов; per-host `requests.total` совпадает (exercises ветку ③ insert на 1-м запросе + ветку ① rlock fast-path на повторах). Прошло
+- [x] Тест: zone at cap → overflow запросы без crash, маппятся на first_node — `test_zone_at_cap` (zone `hosts_b:3`, порт 8082): 8 distinct хостов в cap-3 зону; все ответы 200, число distinct per-host зон в API ≤ 3 (overflow folds на first_node, ветка ②), финальный запрос `alive.example.com` 200 → сервер жив. Прошло
+- [x] Примечание: race condition (два worker'а вставляют одновременно) через Test::Nginx не тестируется — single-client framework. Race-closure доказывается кодом + аудитом (/nginx-c-audit). — добавлено как NOTE-комментарий в шапке `tests/status_zone_rlock.t` (ссылается на double-check re-lookup под wlock + nginx-c-audit/ASAN/valgrind passes)
+- [x] Запустить `prove tests/status_zone_rlock.t` — все тесты проходят — **PASS**: `TEST_ANGIE_BINARY=$(pwd)/../objs/angie prove -v status_zone_rlock.t` → `Result: PASS`, 36/36 (31 авторских + 5 framework-проверок: API + no alert/crit/emerg/sanitizer errors). Env var — `TEST_ANGIE_BINARY` (не `TEST_NGINX_BINARY`; подтверждено `tests/lib/Test/Nginx.pm:45` и `tests/README:17`), default `../objs/angie`. Бинарь `objs/angie` собран в Task 3
 
 ### Task 7: Подготовить upstream MR
 
